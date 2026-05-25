@@ -543,8 +543,10 @@ struct AlsaMidiHelpers
             snd_seq_nonblock (handle, SND_SEQ_NONBLOCK);
             snd_seq_set_client_name (handle, getAlsaMidiName().toRawUTF8());
 
+            // Nomad2026: Force legacy MIDI 1.0 mode so that classic ALSA seq clients
+            // (hardware devices) are visible. UMP mode hides them on some kernels/PipeWire setups.
             if (snd_seq_set_client_midi_version != nullptr)
-                snd_seq_set_client_midi_version (handle, SND_SEQ_CLIENT_UMP_MIDI_2_0);
+                snd_seq_set_client_midi_version (handle, SND_SEQ_CLIENT_LEGACY_MIDI);
 
             return rawToUniquePtr (new Client (l, handle));
         }
@@ -614,6 +616,10 @@ struct AlsaMidiHelpers
             : listener (l), handle (h)
         {
             jassert (handle != nullptr);
+            // Synchronously populate the endpoint cache so that
+            // getAvailableDevices() returns results immediately
+            // instead of requiring an async port-change event first.
+            cachedEndpoints = findEndpoints (handle.get());
         }
 
         void pushUmp (int port, ump::View view, double time) override
@@ -674,8 +680,9 @@ struct AlsaMidiHelpers
                 while (snd_seq_query_next_port (seq, portInfo) == 0)
                 {
                     constexpr auto mask = SND_SEQ_PORT_CAP_SUBS_READ | SND_SEQ_PORT_CAP_SUBS_WRITE;
+                    const auto caps = snd_seq_port_info_get_capability (portInfo);
 
-                    if ((snd_seq_port_info_get_capability (portInfo) & mask) == 0)
+                    if ((caps & mask) == 0)
                         continue;
 
                     const auto info = AlsaClientInfo::makeProxy (clientInfo, portInfo);
@@ -1027,7 +1034,10 @@ struct AlsaMidiHelpers
 
         bool send (ump::Iterator b, ump::Iterator e) override
         {
-            if (snd_seq_ump_event_output_direct != nullptr)
+            // Only use UMP output for real UMP endpoints.
+            // Legacy/proxy ports (e.g. hardware MIDI interfaces) must use
+            // bytestream even when the kernel exposes UMP APIs.
+            if (snd_seq_ump_event_output_direct != nullptr && port->isUmpEndpoint())
             {
                 for (const auto& v : makeRange (b, e))
                     sendUmp (v);
